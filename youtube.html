@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>Lecteur YouTube du phonographe</title>
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta name="robots" content="noindex" />
+    <style>html, body { margin: 0; background: transparent; overflow: hidden; } iframe { position: absolute; top: 0; left: 0; width: 320px; height: 200px; border: 0; }</style>
+  </head>
+  <body>
+    <script>
+      "use strict";
+      // Petite page posee sur internet : YouTube refuse de jouer dans une page qui n'a pas d'adresse (erreur 153), et les pages du jeu n'en ont pas.
+      // Elle ouvre le lecteur officiel de YouTube et le pilote. Elle ne garde rien et n'envoie rien a personne d'autre que YouTube et le jeu.
+      (() => {
+        const YT = "https://www.youtube-nocookie.com", ECART = 2.5;
+        const envoyer = (n, d) => { if (window.callEvent) window.callEvent(n, JSON.stringify(d || {})); };
+        const pistes = new Map(); // id -> { id, jeton, yt, cadre, v, joue, cale, pos, t0, etat, temps, tempsT0, duree, titre, dit }
+        const secondes = () => performance.now() / 1000, attendu = (p) => p.pos + (p.joue && p.cale ? secondes() - p.t0 : 0);
+        const ERREURS = { 2: "ce lien n'est pas bon", 5: "le lecteur de YouTube a planté", 100: "cette vidéo n'existe plus, ou elle est privée", 101: "YouTube refuse de la jouer ici (vidéo disparue, privée, ou interdite hors de YouTube)", 150: "YouTube refuse de la jouer ici (vidéo disparue, privée, ou interdite hors de YouTube)", 153: "YouTube refuse cette page" };
+        const ordre = (p, func, ...args) => { try { p.cadre.contentWindow.postMessage(JSON.stringify({ event: "command", func, args, id: p.nom, channel: "widget" }), YT); } catch (_) { /* pas encore la */ } };
+        const force = (p) => { ordre(p, "setVolume", Math.round(Math.max(0, Math.min(1, p.v)) * 100)); if (p.v > 0) ordre(p, "unMute"); };
+        function arreter(id) { const p = pistes.get(id); if (!p) return; pistes.delete(id); clearInterval(p.salut); p.cadre.remove(); }
+        addEventListener("son:piste", (e) => {
+          const d = e.detail || {};
+          arreter(d.id);
+          if (!/^[\w-]{11}$/.test(String(d.yt))) return envoyer("panne", { id: d.id, jeton: d.jeton, texte: ERREURS[2] });
+          const p = { id: d.id, jeton: d.jeton, yt: d.yt, nom: `p${d.id}-${d.jeton}`, v: Number(d.v) || 0, joue: d.joue !== false, cale: d.cale === true, pos: Number(d.pos) || 0, t0: secondes(), etat: -1, temps: 0, tempsT0: 0, duree: 0, titre: "" };
+          pistes.set(p.id, p);
+          const f = document.createElement("iframe");
+          p.cadre = f;
+          f.allow = "autoplay; encrypted-media"; f.referrerPolicy = "strict-origin-when-cross-origin"; f.title = "YouTube";
+          f.src = `${YT}/embed/${p.yt}?enablejsapi=1&autoplay=${p.joue ? 1 : 0}&controls=0&disablekb=1&fs=0&playsinline=1&rel=0&iv_load_policy=3&start=${Math.max(0, Math.floor(attendu(p)))}&origin=${encodeURIComponent(location.origin)}`;
+          f.onload = () => { const dire = () => { try { f.contentWindow.postMessage(JSON.stringify({ event: "listening", id: p.nom, channel: "widget" }), YT); } catch (_) { /* parti */ } }; dire(); p.salut = setInterval(() => { if (p.entend) clearInterval(p.salut); else dire(); }, 400); };
+          document.body.append(f);
+        });
+        addEventListener("message", (e) => {
+          if (e.origin !== YT) return;
+          const p = [...pistes.values()].find((x) => x.cadre.contentWindow === e.source);
+          if (!p) return;
+          let m = null;
+          try { m = typeof e.data === "string" ? JSON.parse(e.data) : e.data; } catch (_) { return; }
+          if (!m) return;
+          p.entend = true;
+          const panne = (n) => { if (p.rate || p.etat === 1 || pistes.get(p.id) !== p) return; p.rate = true; envoyer("panne", { id: p.id, jeton: p.jeton, texte: ERREURS[n] || `YouTube répond l'erreur ${n}` }); };
+          if (m.event === "onError") return panne(Number((m.info && m.info.errorCode) || m.info) || 150);
+          if (m.info && m.info.videoData && m.info.videoData.errorCode) { setTimeout(() => panne(150), 3000); return; } // le numero arrive juste apres ; sinon on le dit quand meme
+          if (m.event === "onReady" || m.event === "initialDelivery") { force(p); if (p.joue) ordre(p, "playVideo"); }
+          const i = m.event === "infoDelivery" || m.event === "initialDelivery" ? m.info || {} : null;
+          if (!i) return;
+          if (Number.isFinite(i.duration) && i.duration > 0) p.duree = i.duration;
+          if (i.videoData && i.videoData.title) p.titre = String(i.videoData.title);
+          if (i.videoData && i.videoData.isLive === true) p.direct = true;
+          if (Number.isFinite(i.currentTime)) { p.temps = i.currentTime; p.tempsT0 = secondes(); }
+          if (Number.isFinite(i.playerState)) {
+            const avant = p.etat; p.etat = i.playerState;
+            if (p.etat === 1 && !p.joue) ordre(p, "pauseVideo");
+            if (p.etat === 0 && avant !== 0) envoyer("fini", { id: p.id, jeton: p.jeton });
+          }
+          if (!p.dit && !p.rate && (p.etat === 1 || (!p.joue && p.etat === 5)) && (p.duree || p.direct)) { p.dit = true; force(p); envoyer("pret", { id: p.id, jeton: p.jeton, duree: p.direct ? 0 : Math.round(p.duree * 10) / 10, titre: p.titre }); }
+        });
+        function recaler(p) {
+          if (!p.cale || p.etat !== 1 || p.direct || !p.duree || !p.tempsT0) return;
+          const o = attendu(p), t = p.temps + (secondes() - p.tempsT0);
+          if (o < p.duree - 1 && Math.abs(t - o) > ECART && secondes() - (p.saut || -99) > 4) { p.saut = secondes(); ordre(p, "seekTo", o, true); }
+        }
+        addEventListener("son:regler", (e) => {
+          const d = e.detail || {}, p = pistes.get(d.id);
+          if (!p || p.jeton !== d.jeton) return;
+          const v = p.v, joue = p.joue;
+          p.v = Number(d.v) || 0; p.joue = d.joue !== false; p.cale = d.cale === true; p.pos = Number(d.pos) || 0; p.t0 = secondes();
+          if (p.v !== v) force(p);
+          if (p.joue !== joue) ordre(p, p.joue ? "playVideo" : "pauseVideo");
+          recaler(p);
+        });
+        addEventListener("son:stop", (e) => arreter((e.detail || {}).id));
+        setInterval(() => { for (const p of pistes.values()) recaler(p); }, 5000);
+        envoyer("la", {});
+      })();
+    </script>
+  </body>
+</html>
